@@ -273,11 +273,12 @@ class Pipeline:
                     task.converted_path = local_path
                     self.stats.add_converted()
             
-            # 5. Subir a SFTP
+            # 5. Subir a SFTP, en una subcarpeta con la fecha de subida (YYYYMMDD)
             task.processing_status = "uploading"
+            fecha_carpeta = datetime.now(timezone.utc).strftime("%Y%m%d")
             upload_data = [{
                 "local_path": task.converted_path or task.local_path,
-                "remote_path": f"{self.sftp_config.upload_path}/{task.target_filename}",
+                "remote_path": f"{self.sftp_config.upload_path}/{fecha_carpeta}/{task.target_filename}",
                 "target_filename": task.target_filename
             }]
             
