@@ -13,6 +13,9 @@ load_dotenv()
 
 logger = get_logger(__name__)
 
+# Filas originales del archivo del cliente, escritas por pipe-reading-csv
+SOURCE_COLLECTION = "registros_sftp"
+
 class FirestoreService:
     def __init__(self):
         self.client: Optional[firestore.Client] = None
@@ -210,6 +213,19 @@ class FirestoreService:
         except Exception as e:
             logger.error(f"❌ Error registrando fallo para {conversation_id}: {e}")
             return None
+
+    def get_track_ids_for_carga(self, carga_id: str) -> set:
+        """track_id de las personas de una carga (registros_sftp)."""
+        if not self.is_connected:
+            self.connect()
+
+        # En registros_sftp el campo "id" guarda el UUID de la carga, sin la fecha adelante
+        carga_uuid = carga_id.split("-", 1)[1] if carga_id[:8].isdigit() and carga_id[8:9] == "-" else carga_id
+        query = self.client.collection(SOURCE_COLLECTION).where("id", "==", carga_uuid)
+        track_ids = {(doc.to_dict() or {}).get('track_id') for doc in query.stream()}
+        track_ids.discard(None)
+        logger.info(f"🗂️ Carga {carga_id}: {len(track_ids)} personas")
+        return track_ids
 
     def requeue_stale_processing(self, max_age_seconds: int) -> int:
         """

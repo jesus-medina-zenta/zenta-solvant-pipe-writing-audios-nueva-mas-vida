@@ -19,6 +19,8 @@ class AudioStatus(str, Enum):
     NOT_FOUND = "NOT_FOUND"
     # Estado final: la llamada no tiene audio real (ej. se cortó al iniciar)
     NO_AUDIO = "NO_AUDIO"
+    # Estado final: el audio no aporta información (buzón, no contacto, corte sin conversación)
+    NO_RELEVANTE = "NO_RELEVANTE"
 
 
 class AudioStatusRecord(BaseModel):

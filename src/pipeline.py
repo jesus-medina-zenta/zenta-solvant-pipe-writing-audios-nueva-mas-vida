@@ -35,6 +35,10 @@ CONVERSION_ATTEMPTS = 3
 STALE_PROCESSING_SECONDS = 30 * 60
 # La carpeta del SFTP es el día de subida en Chile, formato DDMMYYYY
 SFTP_FOLDER_TZ = ZoneInfo("America/Santiago")
+# Solo se suben audios con información útil para el cliente: contacto real con resultado
+RELEVANT_OUTCOMES = {"PP", "TA", "DD", "YC", "DE", "ND", "IN", "FO"}
+# Una llamada interrumpida (LI) se sube solo si alcanzó a haber conversación
+LI_MIN_SECONDS = 30
 
 
 class Pipeline:
@@ -77,10 +81,13 @@ class Pipeline:
             "extensions": [".mp3"]
         }
         
+        # Si viene, solo se procesan los audios de esa carga (ej. "24092026-f5231027-...")
+        self.carga_id = os.getenv("AUDIO_CARGA_ID", "").strip()
+
         # Directorio temporal y estadísticas
         self.temp_dir = tempfile.mkdtemp(prefix="audio_pipeline_")
         self.stats = ProcessingStats()
-        
+
     async def run(self) -> bool:
         """
         Ejecuta el pipeline completo basado en estados de Firestore.
@@ -104,6 +111,7 @@ class Pipeline:
 
             # Paso 1: Obtener audios pendientes desde Firestore
             pending_audios = self.firestore_service._query_pending_audios_sync(limit=self.batch_size * 10)
+            pending_audios = self._select_audios(pending_audios)
             if not pending_audios:
                 logger.info("ℹ️ No hay audios pendientes para procesar")
                 return True
@@ -340,6 +348,54 @@ class Pipeline:
         except Exception as e:
             logger.error(f"❌ Error procesando {task.conversation_id}: {e}")
             return self._fail_task(task, str(e))
+
+    @staticmethod
+    def _not_relevant_reason(call_record: Optional[Any]) -> Optional[str]:
+        """
+        Motivo por el que un audio no aporta información al cliente, o None si se
+        debe subir. Sin registro de llamada no se puede evaluar: se sube.
+        """
+        if call_record is None:
+            return None
+        analysis = getattr(call_record, "analysis", None) or {}
+        outcome = (((analysis.get("data_collection_results") or {}).get("final_call_outcome") or {})
+                   .get("value")) or ""
+        duration = int(getattr(call_record, "call_duration_secs", 0) or 0)
+
+        if outcome in RELEVANT_OUTCOMES:
+            return None
+        if outcome == "LI" and duration >= LI_MIN_SECONDS:
+            return None
+        if outcome == "LI":
+            return f"llamada interrumpida de {duration}s"
+        return f"resultado {outcome or 'sin clasificar'}"
+
+    def _select_audios(self, pending_audios: List[AudioStatusRecord]) -> List[AudioStatusRecord]:
+        """
+        Deja solo los audios a subir: de la carga indicada (AUDIO_CARGA_ID, si viene)
+        y con información relevante. Los no relevantes quedan en NO_RELEVANTE para
+        no volver a evaluarlos; los de otras cargas no se tocan.
+        """
+        carga_tracks = self.firestore_service.get_track_ids_for_carga(self.carga_id) if self.carga_id else None
+        selected, other_cargas, not_relevant = [], 0, 0
+
+        for record in pending_audios:
+            call_record = self.firestore_service._get_call_record_sync(record.id_conversacion)
+            if carga_tracks is not None and getattr(call_record, "track_id", None) not in carga_tracks:
+                other_cargas += 1
+                continue
+
+            reason = self._not_relevant_reason(call_record)
+            if reason:
+                not_relevant += 1
+                if self.enable_status_updates:
+                    self.firestore_service._update_audio_status_sync(record.id_conversacion, AudioStatus.NO_RELEVANTE)
+                logger.info(f"⏭️ {record.id_conversacion} no se sube: {reason}")
+                continue
+            selected.append(record)
+
+        logger.info(f"🎯 Audios a subir: {len(selected)} | no relevantes: {not_relevant} | de otras cargas: {other_cargas}")
+        return selected
 
     def _fail_task(self, task: AudioProcessingTask, error_message: str) -> AudioProcessingTask:
         """

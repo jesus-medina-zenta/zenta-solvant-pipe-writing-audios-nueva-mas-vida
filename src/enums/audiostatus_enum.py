@@ -12,3 +12,4 @@ class AudioStatus(str, Enum):
     FAILED = "FAILED"
     NOT_FOUND = "NOT_FOUND"
     NO_AUDIO = "NO_AUDIO"
+    NO_RELEVANTE = "NO_RELEVANTE"

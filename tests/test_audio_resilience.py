@@ -12,6 +12,7 @@ import re
 import shutil
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -45,6 +46,15 @@ def _record(conversation_id: str) -> AudioStatusRecord:
     )
 
 
+def _call_record(outcome, duration, track_id="track-1"):
+    """Registro de llamada (registros_llamadas) con su resultado y duración."""
+    return SimpleNamespace(
+        analysis={"data_collection_results": {"final_call_outcome": {"value": outcome}}},
+        call_duration_secs=duration,
+        track_id=track_id,
+    )
+
+
 def _build_pipeline(pending, fixture_by_id):
     """Pipeline con GCS, SFTP y Firestore simulados; ffmpeg y pydub son reales."""
     pipe = Pipeline()
@@ -55,7 +65,7 @@ def _build_pipeline(pending, fixture_by_id):
     firestore._update_audio_status_sync.return_value = True
     firestore.register_failed_attempt.return_value = AudioStatus.AUDIO_SAVED_IN_BUCKET
     firestore.update_call_duration_audio.return_value = True
-    firestore._get_call_record_sync.return_value = MagicMock()
+    firestore._get_call_record_sync.return_value = _call_record("PP", 60)
     pipe.firestore_service = firestore
 
     async def find_file(conversation_id):
@@ -187,6 +197,45 @@ class TestPipelineRun:
         assert asyncio.run(pipe.run()) is True
         pipe.firestore_service.requeue_stale_processing.assert_called_once_with(
             pipeline_module.STALE_PROCESSING_SECONDS)
+
+
+class TestRelevancia:
+    @pytest.mark.parametrize("outcome, duration, se_sube", [
+        ("PP", 90, True),
+        ("DD", 57, True),
+        ("IN", 11, True),
+        ("LI", 34, True),
+        ("LI", 12, False),
+        ("BV", 20, False),
+        ("NC", 5, False),
+        (None, 9, False),
+    ])
+    def test_criterio_de_relevancia(self, outcome, duration, se_sube):
+        assert (Pipeline._not_relevant_reason(_call_record(outcome, duration)) is None) is se_sube
+
+    def test_audio_no_relevante_queda_marcado_y_no_se_sube(self):
+        pipe = _build_pipeline([_record("conv_buzon000001")], {"conv_buzon000001": "valid_call.mp3"})
+        pipe.firestore_service._get_call_record_sync.return_value = _call_record("BV", 20)
+
+        assert asyncio.run(pipe.run()) is True
+
+        assert _statuses(pipe.firestore_service)["conv_buzon000001"] == [AudioStatus.NO_RELEVANTE]
+        pipe.sftp_service.load.assert_not_called()
+
+    def test_con_carga_solo_procesa_audios_de_esa_carga(self):
+        pipe = _build_pipeline([_record("conv_lote00000001"), _record("conv_prueba000001")],
+                               {"conv_lote00000001": "valid_call.mp3", "conv_prueba000001": "valid_call.mp3"})
+        pipe.carga_id = "24092026-lote"
+        pipe.firestore_service.get_track_ids_for_carga.return_value = {"track-lote"}
+        pipe.firestore_service._get_call_record_sync.side_effect = lambda conv: _call_record(
+            "PP", 90, track_id="track-lote" if "lote" in conv else "track-prueba")
+
+        assert asyncio.run(pipe.run()) is True
+
+        statuses = _statuses(pipe.firestore_service)
+        assert statuses["conv_lote00000001"][-1] == AudioStatus.UPLOADED_TO_SFTP
+        assert "conv_prueba000001" not in statuses
+        assert pipe.sftp_service.load.call_count == 1
 
 
 class TestRegisterFailedAttempt:
