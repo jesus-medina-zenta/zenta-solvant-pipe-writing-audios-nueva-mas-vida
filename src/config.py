@@ -59,6 +59,10 @@ class SFTPConfig(BaseSettings):
     upload_path: str
     # Huella SHA256 de la host key del servidor (formato ssh-keygen: SHA256:xxxx).
     host_key_fingerprint: str = ""
+    # Retencion: maximo de carpetas de dia dentro de upload_path (las mas antiguas se eliminan)
+    retention_folders: int = 10
+    # False = solo registra lo que eliminaria (dry-run). True = elimina de verdad.
+    retention_apply: bool = False
 
     model_config = {
         "env_prefix": "SFTP_",

@@ -2,9 +2,11 @@ import asyncio
 import base64
 import hashlib
 import queue
+import stat
 from typing import List, Dict, Any
 import paramiko
 from src.utils.logger import get_logger
+from src.utils.seleccion import carpetas_a_eliminar
 
 logger = get_logger(__name__)
 
@@ -106,6 +108,42 @@ class SFTPService:
         else:
             self._cerrar(conexion)
         return successful_uploads == len(upload_data)
+
+    def aplicar_retencion(self, carpeta_base: str, maximo: int, aplicar: bool, protegidas=()) -> List[str]:
+        """Conexion propia: deja como maximo `maximo` carpetas de dia en `carpeta_base`."""
+        conexion = self._conectar()
+        try:
+            return self._retencion(conexion[1], carpeta_base, maximo, aplicar, protegidas)
+        finally:
+            self._cerrar(conexion)
+
+    @classmethod
+    def _retencion(cls, sftp_client, carpeta_base: str, maximo: int, aplicar: bool, protegidas=()) -> List[str]:
+        base = carpeta_base.rstrip("/")
+        carpetas = [a.filename for a in sftp_client.listdir_attr(base) if stat.S_ISDIR(a.st_mode)]
+        sobrantes = carpetas_a_eliminar(carpetas, maximo, protegidas)
+        logger.info(
+            f"Retencion SFTP {base}: {len(carpetas)} carpetas, maximo {maximo}, "
+            f"a eliminar {len(sobrantes)} ({'APLICA' if aplicar else 'DRY-RUN'})"
+        )
+        for nombre in sobrantes:
+            if not aplicar:
+                logger.info(f"[DRY-RUN] se eliminaria {base}/{nombre}")
+                continue
+            cls._eliminar_arbol(sftp_client, f"{base}/{nombre}")
+            logger.info(f"Carpeta eliminada por retencion: {base}/{nombre}")
+        return sobrantes
+
+    @classmethod
+    def _eliminar_arbol(cls, sftp_client, ruta: str) -> None:
+        """Borra una carpeta remota y su contenido (los enlaces simbolicos se borran, no se siguen)."""
+        for entrada in sftp_client.listdir_attr(ruta):
+            hijo = f"{ruta}/{entrada.filename}"
+            if stat.S_ISDIR(entrada.st_mode):
+                cls._eliminar_arbol(sftp_client, hijo)
+            else:
+                sftp_client.remove(hijo)
+        sftp_client.rmdir(ruta)
 
     async def disconnect(self) -> None:
         """Cierra las conexiones que quedaron en el pool."""

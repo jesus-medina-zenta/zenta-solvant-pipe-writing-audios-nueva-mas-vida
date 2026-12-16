@@ -118,6 +118,7 @@ class Pipeline:
 
             if not pending_audios:
                 logger.info("No hay audios pendientes para procesar")
+                await self._aplicar_retencion_sftp()
                 return True
 
             self.stats.total_files = len(pending_audios)
@@ -176,6 +177,7 @@ class Pipeline:
             else:
                 logger.warning(f"Pipeline completado con advertencias - {success_rate:.1%} de éxito, {sin_procesar} sin procesar")
 
+            await self._aplicar_retencion_sftp()
             return pipeline_success
 
         except Exception as e:
@@ -185,6 +187,24 @@ class Pipeline:
             await self._cleanup()
             if not self.stats.end_time:
                 self.stats.finish()
+
+    async def _aplicar_retencion_sftp(self) -> None:
+        """Deja como maximo N carpetas de dia en el SFTP. Nunca hace fallar el job."""
+        try:
+            if getattr(self.pipeline_config, "target_date", None):
+                logger.info("Retencion SFTP omitida: corrida manual con PIPE_TARGET_DATE")
+                return
+            carpeta_hoy = self._get_remote_upload_dir()
+            base, _, nombre_hoy = carpeta_hoy.rpartition("/")
+            await asyncio.to_thread(
+                self.sftp_service.aplicar_retencion,
+                base,
+                self.sftp_config.retention_folders,
+                self.sftp_config.retention_apply,
+                (nombre_hoy,),
+            )
+        except Exception as e:
+            logger.warning(f"No se pudo aplicar la retencion del SFTP: {e}")
 
     def _get_remote_upload_dir(self) -> str:
         return carpeta_del_dia(self.sftp_config.upload_path, self.target_date)

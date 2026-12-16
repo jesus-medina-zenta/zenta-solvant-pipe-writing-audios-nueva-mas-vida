@@ -84,3 +84,31 @@ def indice_por_conversacion(
 def limitar(audios: List[T], maximo: int) -> List[T]:
     """Tope de audios por corrida; 0 o negativo = sin tope."""
     return audios[:maximo] if maximo and maximo > 0 else audios
+
+
+def fecha_de_carpeta(nombre: str) -> Optional[date]:
+    """Fecha de una carpeta de dia (YYYYMMDD, o DDMMYYYY de versiones antiguas); None si no lo es."""
+    if len(nombre) != 8 or not nombre.isdigit():
+        return None
+    for formato in ("%Y%m%d", "%d%m%Y"):
+        try:
+            fecha = datetime.strptime(nombre, formato).date()
+        except ValueError:
+            continue
+        if 2000 <= fecha.year <= 2100:
+            return fecha
+    return None
+
+
+def carpetas_a_eliminar(nombres: Iterable[str], maximo: int, protegidas: Iterable[str] = ()) -> List[str]:
+    """
+    De las carpetas con nombre de fecha, las que sobran para quedar en `maximo` (las mas antiguas).
+    Los nombres que no son fecha y las `protegidas` nunca se devuelven.
+    """
+    protegidas = set(protegidas)
+    con_fecha = sorted(
+        ((fecha_de_carpeta(n), n) for n in nombres if fecha_de_carpeta(n) is not None),
+        reverse=True,
+    )
+    sobrantes = [n for _, n in con_fecha[max(maximo, 1):]]
+    return [n for n in sobrantes if n not in protegidas]
