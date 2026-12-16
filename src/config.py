@@ -43,7 +43,7 @@ class AppConfig(BaseSettings):
     retry_delay: int = Field(default=5, description="Delay entre reintentos en segundos")
 
     #configuración de agente
-    agent_id: str = Field(default="agent_8501k59e3x6qe3rbw4vzt66rtae0", description="ID del agente")
+    agent_id: str = Field(default="agent_8501k59e3x6qe3rbw4vzt66rtae0", description="ID(s) de agente separados por coma")
 
     model_config = {
         "env_file": ".env",
@@ -57,6 +57,8 @@ class SFTPConfig(BaseSettings):
     username: str
     password: str
     upload_path: str
+    # Huella SHA256 de la host key del servidor (formato ssh-keygen: SHA256:xxxx).
+    host_key_fingerprint: str = ""
 
     model_config = {
         "env_prefix": "SFTP_",
@@ -96,6 +98,13 @@ class PipelineConfig(BaseSettings):
     """Configuración para el pipeline."""
     delete_after_upload: bool = Field(default=True, description="Borrar archivos del bucket después de subir")
     convert_to_wav: bool = Field(default=True, description="Convertir archivos a formato WAV")
+    target_date: Optional[str] = Field(default=None, description="Fecha a procesar en formato DDMMYYYY, YYYYMMDD o YYYY-MM-DD")
+    target_timezone: str = Field(default="America/Santiago", description="Zona horaria para interpretar target_date")
+    excluded_outcomes: str = Field(default="NC,BV", description="Resultados de llamada cuyo audio no se sube (separados por coma)")
+    batch_size: int = Field(default=20, description="Audios que se marcan PROCESSING y se procesan por tanda")
+    concurrency: int = Field(default=4, description="Audios procesados en paralelo dentro de una tanda")
+    max_audios: int = Field(default=0, description="Tope de audios por corrida; 0 = todos los pendientes del dia")
+    max_run_seconds: int = Field(default=0, description="No inicia tandas nuevas pasado este tiempo; 0 = sin limite")
     
     model_config = {
         "env_prefix": "PIPE_",

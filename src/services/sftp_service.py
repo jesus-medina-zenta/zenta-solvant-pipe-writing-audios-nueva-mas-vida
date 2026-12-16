@@ -1,118 +1,132 @@
 import asyncio
-import threading
+import base64
+import hashlib
+import queue
 from typing import List, Dict, Any
 import paramiko
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+class _FingerprintPolicy(paramiko.MissingHostKeyPolicy):
+    """Acepta solo la host key cuya huella SHA256 coincide con la configurada."""
+
+    def __init__(self, expected: str):
+        self.expected = expected.strip()
+
+    def missing_host_key(self, client, hostname, key):
+        digest = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
+        if f"SHA256:{digest}" != self.expected:
+            raise paramiko.SSHException(f"Host key inesperada para {hostname}")
+
+
 class SFTPService:
     """
-    Servicio SFTP thread-safe para subida de archivos.
+    Subida de archivos al SFTP. Cada subida corre en un hilo y usa una conexion propia,
+    tomada de un pool: asi varias subidas avanzan en paralelo sin abrir una conexion
+    (handshake SSH) por cada archivo.
     """
-    
+
     def __init__(self, sftp_config):
         self.config = sftp_config
-        self._lock = asyncio.Lock()  # Lock para operaciones SFTP
-        
-    async def load(self, upload_data: List[Dict[str, Any]]) -> bool:
-        """
-        Sube archivos al servidor SFTP de forma thread-safe.
-        """
-        async with self._lock:  # Asegurar que solo una operación SFTP a la vez
-            return await self._upload_files_sync(upload_data)
-    
-    async def _upload_files_sync(self, upload_data: List[Dict[str, Any]]) -> bool:
-        """
-        Método interno para subir archivos de forma síncrona.
-        """
-        ssh_client = None
-        sftp_client = None
-        
-        try:
-            # Crear nueva conexión para cada operación
-            ssh_client = paramiko.SSHClient()
-            ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-            
-            # Conectar con timeout
-            logger.debug(f"🔗 Conectando a SFTP: {self.config.host}:{self.config.port}")
-            ssh_client.connect(
-                hostname=self.config.host,
-                port=self.config.port,
-                username=self.config.username,
-                password=self.config.password,
-                timeout=30,
-                auth_timeout=30
-            )
-            
-            sftp_client = ssh_client.open_sftp()
-            logger.debug("✅ Conexión SFTP establecida")
-            
-            # Subir archivos
-            logger.info(f"📤 Iniciando subida de {len(upload_data)} archivos...")
-            
-            successful_uploads = 0
-            for i, file_info in enumerate(upload_data):
-                try:
-                    local_path = file_info["local_path"]
-                    remote_path = file_info["remote_path"]
-                    filename = file_info["target_filename"]
-                    
-                    logger.info(f"📤 [{i+1}/{len(upload_data)}] Subiendo: {filename}")
-                    
-                    # Crear directorio remoto si no existe (incluyendo subcarpetas nuevas, ej. por fecha)
-                    remote_dir = '/'.join(remote_path.split('/')[:-1])
-                    try:
-                        self._ensure_remote_dir(sftp_client, remote_dir)
-                    except Exception as mkdir_error:
-                        logger.warning(f"⚠️ No se pudo verificar/crear directorio remoto {remote_dir}: {mkdir_error}")
-                    
-                    # Subir archivo
-                    sftp_client.put(local_path, remote_path)
-                    logger.info(f"✅ [{i+1}/{len(upload_data)}] Subido: {filename} → {remote_path}")
-                    successful_uploads += 1
-                    
-                except Exception as upload_error:
-                    logger.error(f"❌ Error subiendo {filename}: {upload_error}")
-                    continue
-            
-            logger.info(f"📊 Subida completada: {successful_uploads}/{len(upload_data)} archivos exitosos")
-            return successful_uploads == len(upload_data)
-            
-        except Exception as e:
-            logger.error(f"❌ Error en conexión SFTP: {e}")
-            return False
-            
-        finally:
-            # Cerrar conexiones
-            try:
-                if sftp_client:
-                    sftp_client.close()
-                if ssh_client:
-                    ssh_client.close()
-                logger.debug("🔌 Conexión SFTP cerrada")
-            except Exception as e:
-                logger.warning(f"⚠️ Error cerrando conexión SFTP: {e}")
+        self._libres: "queue.SimpleQueue" = queue.SimpleQueue()
+        self._carpetas_listas: set = set()
 
-    def _ensure_remote_dir(self, sftp_client, remote_dir: str) -> None:
-        """
-        Crea recursivamente un directorio remoto si no existe.
-        paramiko.SFTPClient no trae 'makedirs', solo 'mkdir' de un nivel.
-        """
-        if not remote_dir or remote_dir in (".", "/"):
+    async def load(self, upload_data: List[Dict[str, Any]]) -> bool:
+        """Sube archivos al servidor SFTP sin bloquear el event loop."""
+        return await asyncio.to_thread(self._upload_files_sync, upload_data)
+
+    def _conectar(self):
+        ssh_client = paramiko.SSHClient()
+        fingerprint = getattr(self.config, "host_key_fingerprint", "")
+        if fingerprint:
+            ssh_client.set_missing_host_key_policy(_FingerprintPolicy(fingerprint))
+        else:
+            logger.warning("SFTP_HOST_KEY_FINGERPRINT no configurada: se acepta cualquier host key (riesgo MITM)")
+            ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+        logger.debug(f"Conectando a SFTP: {self.config.host}:{self.config.port}")
+        ssh_client.connect(
+            hostname=self.config.host,
+            port=self.config.port,
+            username=self.config.username,
+            password=self.config.password,
+            timeout=30,
+            auth_timeout=30
+        )
+        try:
+            return ssh_client, ssh_client.open_sftp()
+        except Exception:
+            ssh_client.close()
+            raise
+
+    def _tomar(self):
+        try:
+            return self._libres.get_nowait()
+        except queue.Empty:
+            return self._conectar()
+
+    @staticmethod
+    def _cerrar(conexion) -> None:
+        for cliente in reversed(conexion):
+            try:
+                cliente.close()
+            except Exception:
+                pass
+
+    def _upload_files_sync(self, upload_data: List[Dict[str, Any]]) -> bool:
+        try:
+            conexion = self._tomar()
+        except Exception as e:
+            logger.error(f"Error en conexion SFTP: {e}")
+            return False
+
+        _, sftp_client = conexion
+        successful_uploads = 0
+        conexion_sana = True
+        for i, file_info in enumerate(upload_data):
+            filename = file_info.get("target_filename")
+            try:
+                remote_path = file_info["remote_path"]
+                remote_dir = '/'.join(remote_path.split('/')[:-1])
+                if remote_dir not in self._carpetas_listas:
+                    self._ensure_remote_dir(sftp_client, remote_dir)
+                    self._carpetas_listas.add(remote_dir)
+
+                sftp_client.put(file_info["local_path"], remote_path)
+                logger.info(f"[{i+1}/{len(upload_data)}] Subido: {filename} -> {remote_path}")
+                successful_uploads += 1
+            except Exception as upload_error:
+                # Tras un error no se sabe si la conexion sigue usable: no vuelve al pool.
+                logger.error(f"Error subiendo {filename}: {upload_error}")
+                conexion_sana = False
+
+        if conexion_sana:
+            self._libres.put(conexion)
+        else:
+            self._cerrar(conexion)
+        return successful_uploads == len(upload_data)
+
+    async def disconnect(self) -> None:
+        """Cierra las conexiones que quedaron en el pool."""
+        while True:
+            try:
+                self._cerrar(self._libres.get_nowait())
+            except queue.Empty:
+                break
+
+    @staticmethod
+    def _ensure_remote_dir(sftp_client, remote_dir: str) -> None:
+        if not remote_dir or remote_dir == "/":
             return
 
         current = ""
-        for part in remote_dir.split("/"):
-            if not part:
-                continue
-            current += f"/{part}"
+        for part in remote_dir.strip("/").split("/"):
+            current = f"{current}/{part}"
             try:
                 sftp_client.stat(current)
-            except FileNotFoundError:
-                sftp_client.mkdir(current)
-
-    async def disconnect(self) -> None:
-        """Método para compatibilidad con el pipeline."""
-        # No necesario ya que cada operación maneja su propia conexión
-        pass
+            except OSError:
+                try:
+                    sftp_client.mkdir(current)
+                except OSError:
+                    sftp_client.stat(current)

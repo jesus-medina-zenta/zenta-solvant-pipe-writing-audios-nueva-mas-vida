@@ -1,5 +1,7 @@
 import asyncio
 from typing import Optional, List
+from datetime import date, datetime, time
+from zoneinfo import ZoneInfo
 from google.cloud import firestore
 from src.models.firestore_records import AudioStatus, AudioStatusRecord, DynamicVariables
 from src.models.data_models import DataRecord
@@ -54,14 +56,48 @@ class FirestoreService:
             self.is_connected = False
             logger.info("Conexión a Firestore cerrada")
 
-    def _query_pending_audios_sync(self, limit: int = 100) -> List[AudioStatusRecord]:
+    def _query_pending_audios_sync(
+        self,
+        limit: Optional[int] = 100,
+        target_date: Optional[date] = None,
+        target_timezone: str = "America/Santiago",
+    ) -> List[AudioStatusRecord]:
         """Consulta síncrona de audios pendientes."""
         if not self.is_connected:
             self.connect()
         
         try:
             collection_ref = self.client.collection(self.audio_status_collection)
-            query = collection_ref.where('status', '==', AudioStatus.AUDIO_SAVED_IN_BUCKET.value).where('agent_id', '==', get_config().agent_id).limit(limit)
+            agent_ids = [
+                agent_id.strip()
+                for agent_id in get_config().agent_id.split(",")
+                if agent_id.strip()
+            ]
+            query = collection_ref.where(
+                'status', '==', AudioStatus.AUDIO_SAVED_IN_BUCKET.value
+            )
+            if len(agent_ids) == 1:
+                query = query.where('agent_id', '==', agent_ids[0])
+            elif len(agent_ids) > 1:
+                query = query.where('agent_id', 'in', agent_ids)
+            else:
+                logger.warning("AGENT_ID no tiene agentes configurados; no se procesarán audios")
+                return []
+
+            target_range = None
+            if target_date:
+                target_range = self._target_date_epoch_range(
+                    target_date,
+                    target_timezone,
+                )
+                start_ts, end_ts = target_range
+                logger.info(
+                    "Filtrando audios por fecha %s: time_stamp >= %s y < %s",
+                    target_date.isoformat(),
+                    start_ts,
+                    end_ts,
+                )
+                # La fecha se filtra localmente para evitar requerir un indice compuesto en Firestore.
             
             docs = query.stream()
 
@@ -69,8 +105,16 @@ class FirestoreService:
             for doc in docs:
                 try:
                     data = doc.to_dict()
+                    if target_range:
+                        timestamp = data.get("time_stamp")
+                        start_ts, end_ts = target_range
+                        if timestamp is None or not (start_ts <= int(timestamp) < end_ts):
+                            continue
+
                     record = AudioStatusRecord(**data)
                     records.append(record)
+                    if limit and len(records) >= limit:
+                        break
                 except Exception as e:
                     logger.warning(f"⚠️ Error procesando documento {doc.id}: {e}")
                     continue
@@ -79,6 +123,13 @@ class FirestoreService:
         except Exception as e:
             logger.error(f"❌ Error obteniendo audios pendientes: {e}")
             return []
+
+    @staticmethod
+    def _target_date_epoch_range(target_date: date, target_timezone: str) -> tuple[int, int]:
+        tz = ZoneInfo(target_timezone)
+        start_dt = datetime.combine(target_date, time.min, tzinfo=tz)
+        end_dt = datetime.combine(target_date, time.max, tzinfo=tz)
+        return int(start_dt.timestamp()), int(end_dt.timestamp()) + 1
 
     def _get_call_record_sync(self, conversation_id: str):
         """
@@ -169,79 +220,6 @@ class FirestoreService:
         except Exception as e:
             logger.error(f"❌ Error actualizando estado para {conversation_id}: {e}")
             return False
-
-    def _find_audio_status_ref(self, conversation_id: str, document_id: Optional[str] = None):
-        """Obtiene la referencia al documento de audios_status de una conversación."""
-        collection_ref = self.client.collection(self.audio_status_collection)
-        if document_id:
-            return collection_ref.document(document_id)
-        docs = list(collection_ref.where('id_conversacion', '==', conversation_id).limit(1).stream())
-        return docs[0].reference if docs else None
-
-    def register_failed_attempt(self, conversation_id: str, error_message: str, max_attempts: int,
-                                document_id: Optional[str] = None) -> Optional[AudioStatus]:
-        """
-        Registra un intento fallido. Si quedan intentos, devuelve el audio a
-        AUDIO_SAVED_IN_BUCKET para que la próxima ejecución lo reintente; si no,
-        lo deja en FAILED. Retorna el estado aplicado (None si no se pudo actualizar).
-        """
-        if not self.is_connected:
-            self.connect()
-
-        try:
-            import time
-
-            doc_ref = self._find_audio_status_ref(conversation_id, document_id)
-            if doc_ref is None:
-                logger.warning(f"⚠️ No se encontró documento para registrar fallo: {conversation_id}")
-                return None
-
-            attempts = int((doc_ref.get().to_dict() or {}).get('intentos') or 0) + 1
-            new_status = AudioStatus.AUDIO_SAVED_IN_BUCKET if attempts < max_attempts else AudioStatus.FAILED
-            doc_ref.update({
-                'status': new_status.value,
-                'intentos': attempts,
-                'ultimo_error': error_message[:500],
-                'update_at': int(time.time()),
-            })
-            logger.info(f"🔁 Fallo {attempts}/{max_attempts} para {conversation_id} → {new_status.value}")
-            return new_status
-
-        except Exception as e:
-            logger.error(f"❌ Error registrando fallo para {conversation_id}: {e}")
-            return None
-
-    def requeue_stale_processing(self, max_age_seconds: int) -> int:
-        """
-        Devuelve a AUDIO_SAVED_IN_BUCKET los audios que quedaron en PROCESSING
-        por más de max_age_seconds (ej. un job que murió a mitad de camino).
-        """
-        if not self.is_connected:
-            self.connect()
-
-        try:
-            import time
-
-            now = int(time.time())
-            query = (self.client.collection(self.audio_status_collection)
-                     .where('status', '==', AudioStatus.PROCESSING.value)
-                     .where('agent_id', '==', get_config().agent_id))
-
-            requeued = 0
-            for doc in query.stream():
-                update_at = int((doc.to_dict() or {}).get('update_at') or 0)
-                if now - update_at >= max_age_seconds:
-                    doc.reference.update({
-                        'status': AudioStatus.AUDIO_SAVED_IN_BUCKET.value,
-                        'update_at': now,
-                    })
-                    requeued += 1
-                    logger.info(f"♻️ Audio {doc.id} llevaba {now - update_at}s en PROCESSING, se reencola")
-            return requeued
-
-        except Exception as e:
-            logger.error(f"❌ Error reencolando audios en PROCESSING: {e}")
-            return 0
 
     def update_log_status(self, log_id: str, status: StatusType, **kwargs) -> bool:
         """

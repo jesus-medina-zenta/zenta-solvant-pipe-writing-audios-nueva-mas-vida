@@ -51,6 +51,7 @@ steps:
       - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_DOCKER_REPOSITORY}/${_COMPONENT_NAME}:$BUILD_ID'
       - '--region'
       - '${_REGION}'
+      - '--max-retries=0'
       - '--service-account'
       - '${_RUN_SERVICE_ACCOUNT_EMAIL}'
       - '--set-env-vars=ENV=${_ENV}'
